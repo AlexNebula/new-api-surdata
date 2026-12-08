@@ -8,9 +8,11 @@
 
 - 基于 New API v1.0.0-rc.52；站点名称、Logo 和 About 通过系统设置管理。
 - 首次访问默认英文；用户手动选择的语言保存在浏览器中。
+- 公开导航和登录页使用横向 Logo 布局，适配 SurData 字标。
 - 前端变更及验证按 [实施计划](PLAN-surdata.md) 执行；后端、模型服务和网关协议未修改。
 - 已完成：前端生产构建、类型检查、语言回归测试及包含前端的 New API 程序编译。
-- 待完成：部署至 GPU 服务器、公开对应源码及公网复验。
+- 已完成：源码公开于 https://github.com/AlexNebula/new-api-surdata；About 保留上游署名和项目链接。
+- 待完成：部署最新版 Logo 布局并复验公网页面。
 
 **An AI gateway for models, applications, and agents**
 
