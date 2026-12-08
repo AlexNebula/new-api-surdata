@@ -12,7 +12,8 @@
 - 前端变更及验证按 [实施计划](PLAN-surdata.md) 执行；后端、模型服务和网关协议未修改。
 - 已完成：前端生产构建、类型检查、语言回归测试及包含前端的 New API 程序编译。
 - 已完成：源码公开于 https://github.com/AlexNebula/new-api-surdata；About 保留上游署名和项目链接。
-- 待完成：部署最新版 Logo 布局并复验公网页面。
+- 已完成：部署最新版 Logo 布局，验证公网 About、英文界面、中文切换及刷新后的语言保持；静态资源由反代机本地提供。
+- 本次品牌和语言工作无待完成项。
 
 **An AI gateway for models, applications, and agents**
 
