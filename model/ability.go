@@ -2,6 +2,7 @@ package model
 
 import (
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -14,6 +15,9 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
+
+// ErrChannelAdmissionRejected means eligible channels existed before the admission filter.
+var ErrChannelAdmissionRejected = errors.New("no eligible channel passed admission")
 
 type Ability struct {
 	Group     string  `json:"group" gorm:"type:varchar(64);primaryKey;autoIncrement:false"`
@@ -122,9 +126,10 @@ func GetChannel(
 	model string,
 	retry int,
 	filters []dto.ChannelFilter,
+	admission ...func(int) bool,
 ) (*Channel, error) {
 	var abilities []Ability
-	err := DB.Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, model, true).Order("priority DESC, weight DESC").Find(&abilities).Error
+	err := DB.Where(map[string]any{"group": group, "model": model, "enabled": true}).Order("priority DESC, weight DESC").Find(&abilities).Error
 	if err != nil {
 		return nil, err
 	}
@@ -132,11 +137,17 @@ func GetChannel(
 	// Like the memory cache, retry with the routing name (for example without
 	// @ modifiers) when no channel serves the exact name.
 	if normalized := ratio_setting.RoutingMatchModelName(model); len(abilities) == 0 && normalized != "" && normalized != model {
-		err = DB.Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, normalized, true).Order("priority DESC, weight DESC").Find(&abilities).Error
+		err = DB.Where(map[string]any{"group": group, "model": normalized, "enabled": true}).Order("priority DESC, weight DESC").Find(&abilities).Error
 		if err != nil {
 			return nil, err
 		}
 		abilities = filterAbilitiesByConstraints(abilities, model, filters)
+	}
+	if len(abilities) > 0 && len(admission) > 0 && admission[0] != nil {
+		abilities = slices.DeleteFunc(abilities, func(ability Ability) bool { return !admission[0](ability.ChannelId) })
+		if len(abilities) == 0 {
+			return nil, ErrChannelAdmissionRejected
+		}
 	}
 	if len(abilities) > 0 {
 		priorities := make([]int64, 0)

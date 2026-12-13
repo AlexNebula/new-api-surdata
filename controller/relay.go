@@ -177,13 +177,6 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 	}()
 
-	if relayFormat != types.RelayFormatOpenAIRealtime {
-		initialChannel := common.GetContextKeyInt(c, constant.ContextKeyChannelId)
-		if newAPIError = checkInferenceLoad(c, initialChannel); newAPIError != nil {
-			return
-		}
-	}
-
 	generalSettings := operation_setting.GetGeneralSetting()
 	if relayFormat == types.RelayFormatClaude && relayInfo.IsStream && generalSettings.PingIntervalEnabled {
 		stopKeepAlive := helper.StartStreamKeepAlive(c, time.Duration(generalSettings.PingIntervalSeconds)*time.Second)
@@ -217,11 +210,6 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			logger.LogError(c, channelErr.Error())
 			newAPIError = channelErr
 			break
-		}
-		if relayFormat != types.RelayFormatOpenAIRealtime && retryParam.GetRetry() > 0 {
-			if newAPIError = checkInferenceLoad(c, channel.Id); newAPIError != nil {
-				break
-			}
 		}
 		service.AppendUsedChannel(c, channel.Id)
 		if billingErr := service.PrepareTieredBillingForSelectedGroup(c, relayInfo); billingErr != nil {
@@ -279,17 +267,6 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		retryLogStr := common.LogText("retry: %s", strings.Trim(strings.Join(strings.Fields(fmt.Sprint(useChannel)), "->"), "[]"))
 		logger.LogInfo(c, retryLogStr)
 	}
-}
-
-func checkInferenceLoad(c *gin.Context, channelID int) *types.NewAPIError {
-	reason := service.InferenceOverloadReason(channelID)
-	if reason == "" {
-		return nil
-	}
-	if !c.Writer.Written() {
-		c.Header("Retry-After", "1")
-	}
-	return types.NewErrorWithStatusCode(errors.New("Inference backend is overloaded"), types.ErrorCode(reason), http.StatusServiceUnavailable, types.ErrOptionWithSkipRetry())
 }
 
 func writeRelayStreamError(c *gin.Context, format types.RelayFormat, apiError *types.NewAPIError) {
@@ -365,6 +342,12 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 		return channel, nil
 	}
 	channel, selectGroup, err := service.CacheGetRandomSatisfiedChannel(retryParam)
+	if errors.Is(err, model.ErrChannelAdmissionRejected) {
+		if !c.Writer.Written() {
+			c.Header("Retry-After", "1")
+		}
+		return nil, types.NewErrorWithStatusCode(err, service.InferenceOverloadCode, http.StatusServiceUnavailable, types.ErrOptionWithSkipRetry())
+	}
 	if err != nil {
 		return nil, types.NewError(errors.New(i18n.T(c, i18n.MsgRelayRetryGetChannelFailed, map[string]any{"Group": selectGroup, "Model": info.OriginModelName, "Error": err.Error()})), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
 	}

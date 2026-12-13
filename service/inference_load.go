@@ -7,21 +7,38 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand/v2"
 	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/QuantumNous/new-api/relaykit/types"
+	metrics "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
 )
 
 const (
-	inferenceSampleInterval = time.Second
-	inferenceSampleMaxAge   = 5 * time.Second
-	inferenceMetricsMaxSize = 4 << 20
+	InferenceOverloadCode   types.ErrorCode = "inference_replicas_overloaded"
+	inferenceSampleInterval                 = time.Second
+	inferenceSampleMaxAge                   = 5 * time.Second
+	inferenceMetricsMaxSize                 = 4 << 20
+)
+
+type inferenceAvailability int
+
+const (
+	inferenceUnknown inferenceAvailability = iota
+	inferenceAvailable
+	inferenceFull
 )
 
 type inferenceLoadConfig struct {
+	MetricsURL          string  `json:"metrics_url"`
+	ExpectedEngines     int     `json:"expected_engines"`
 	MetricsPort         int     `json:"metrics_port"`
 	MaxWaiting          int     `json:"max_waiting"`
 	MaxRunning          int     `json:"max_running"`
@@ -29,22 +46,28 @@ type inferenceLoadConfig struct {
 }
 
 type inferenceLoadSample struct {
-	waiting, running     float64
-	queueSum, queueCount float64
-	observedAt           time.Time
-	queueTime            float64
-	queueObservedAt      time.Time
+	waiting, running       float64
+	hasWaiting, hasRunning bool
+	queueSum, queueCount   float64
+	hasQueueTime           bool
+	queueTime              float64
+	queueObservedAt        time.Time
+}
+
+type inferenceLoadSnapshot struct {
+	engines map[string]inferenceLoadSample
+	at      time.Time
 }
 
 type inferenceLoadMonitor struct {
 	config inferenceLoadConfig
-	sample atomic.Pointer[inferenceLoadSample]
+	sample atomic.Pointer[inferenceLoadSnapshot]
 }
 
 // The map is published at startup and remains read-only thereafter.
 var inferenceLoadMonitors map[int]*inferenceLoadMonitor
 
-// StartInferenceLoadMonitor configures optional per-channel sampling of local vLLM metrics.
+// StartInferenceLoadMonitor configures optional per-channel vLLM metric sources.
 func StartInferenceLoadMonitor(ctx context.Context, raw string) error {
 	if strings.TrimSpace(raw) == "" {
 		return nil
@@ -60,44 +83,58 @@ func StartInferenceLoadMonitor(ctx context.Context, raw string) error {
 	}
 	monitors := make(map[int]*inferenceLoadMonitor, len(configs))
 	for id, cfg := range configs {
-		if id <= 0 || cfg.MetricsPort <= 0 || cfg.MetricsPort > 65535 ||
-			cfg.MaxWaiting < 0 || cfg.MaxRunning < 0 || cfg.MaxQueueTimeSeconds < 0 ||
+		if id <= 0 || cfg.ExpectedEngines < 0 || cfg.MaxWaiting < 0 || cfg.MaxRunning < 0 || cfg.MaxQueueTimeSeconds < 0 ||
 			(cfg.MaxWaiting == 0 && cfg.MaxRunning == 0 && cfg.MaxQueueTimeSeconds == 0) {
-			return fmt.Errorf("invalid NEW_API_INFERENCE_LOAD_LIMITS for channel %d", id)
+			return fmt.Errorf("invalid inference load thresholds for channel %d", id)
+		}
+		if cfg.MetricsURL == "" && cfg.MetricsPort > 0 && cfg.MetricsPort <= 65535 {
+			cfg.MetricsURL = fmt.Sprintf("http://127.0.0.1:%d/metrics", cfg.MetricsPort)
+		} else if cfg.MetricsPort != 0 {
+			return fmt.Errorf("invalid inference metrics port or conflicting URL for channel %d", id)
+		}
+		endpoint, err := url.Parse(cfg.MetricsURL)
+		if err != nil || (endpoint.Scheme != "http" && endpoint.Scheme != "https") ||
+			endpoint.Hostname() == "" || endpoint.EscapedPath() != "/metrics" || endpoint.User != nil ||
+			endpoint.RawQuery != "" || endpoint.ForceQuery || endpoint.Fragment != "" {
+			return fmt.Errorf("channel %d requires an HTTP(S) /metrics URL without credentials, query, or fragment", id)
 		}
 		monitors[id] = &inferenceLoadMonitor{config: cfg}
 	}
 	inferenceLoadMonitors = monitors
 
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = nil
 	client := &http.Client{
 		Timeout:   500 * time.Millisecond,
-		Transport: &http.Transport{MaxIdleConnsPerHost: 2},
+		Transport: transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
+	slots := make(chan struct{}, 256)
 	for _, monitor := range monitors {
-		go monitor.poll(ctx, client)
+		go monitor.poll(ctx, client, slots)
 	}
 	return nil
 }
 
-func (m *inferenceLoadMonitor) poll(ctx context.Context, client *http.Client) {
+func (m *inferenceLoadMonitor) poll(ctx context.Context, client *http.Client, slots chan struct{}) {
+	delay := time.NewTimer(rand.N(inferenceSampleInterval))
+	defer delay.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case <-delay.C:
+	}
 	ticker := time.NewTicker(inferenceSampleInterval)
 	defer ticker.Stop()
-	url := fmt.Sprintf("http://127.0.0.1:%d/metrics", m.config.MetricsPort)
 	for {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-		if err == nil {
-			req.Header.Set("Accept", "text/plain; version=0.0.4")
-			if resp, err := client.Do(req); err == nil {
-				if resp.StatusCode == http.StatusOK {
-					if next, err := readInferenceLoad(resp.Body, m.config.MaxQueueTimeSeconds > 0); err == nil {
-						m.update(next, time.Now())
-					}
-				}
-				resp.Body.Close()
-			}
+		select {
+		case slots <- struct{}{}:
+			m.scrape(ctx, client)
+			<-slots
+		default:
+			// Do not accumulate a backlog of stale scrape requests.
 		}
 		select {
 		case <-ctx.Done():
@@ -107,95 +144,146 @@ func (m *inferenceLoadMonitor) poll(ctx context.Context, client *http.Client) {
 	}
 }
 
-func readInferenceLoad(r io.Reader, requireQueueTime bool) (inferenceLoadSample, error) {
-	var sample inferenceLoadSample
+func (m *inferenceLoadMonitor) scrape(ctx context.Context, client *http.Client) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, m.config.MetricsURL, nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("Accept", "text/plain; version=0.0.4")
+	resp, err := client.Do(req)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return
+	}
+	if next, err := readInferenceLoad(resp.Body, m.config.MaxQueueTimeSeconds > 0); err == nil {
+		m.update(next, time.Now())
+	}
+}
+
+func readInferenceLoad(r io.Reader, requireQueueTime bool) (map[string]inferenceLoadSample, error) {
 	body, err := io.ReadAll(io.LimitReader(r, inferenceMetricsMaxSize+1))
 	if err != nil {
-		return sample, err
+		return nil, err
 	}
 	if len(body) > inferenceMetricsMaxSize {
-		return sample, fmt.Errorf("vLLM metrics response exceeds size limit")
+		return nil, fmt.Errorf("vLLM metrics response exceeds size limit")
 	}
 	var parser expfmt.TextParser
 	families, err := parser.TextToMetricFamilies(bytes.NewReader(body))
 	if err != nil {
-		return sample, err
+		return nil, err
 	}
-	for name, dst := range map[string]*float64{
-		"vllm:num_requests_waiting": &sample.waiting,
-		"vllm:num_requests_running": &sample.running,
-	} {
-		family := families[name]
-		if len(family.GetMetric()) == 0 {
-			return sample, fmt.Errorf("missing gauge %s", name)
-		}
-		for _, metric := range family.GetMetric() {
-			gauge := metric.GetGauge()
-			if gauge == nil || !validInferenceMetric(gauge.GetValue()) {
-				return sample, fmt.Errorf("invalid gauge %s", name)
-			}
-			*dst += gauge.GetValue()
-		}
+	engines := make(map[string]inferenceLoadSample)
+	for _, metric := range families["vllm:num_requests_waiting"].GetMetric() {
+		key := inferenceMetricKey(metric)
+		sample := engines[key]
+		gauge := metric.GetGauge()
+		sample.waiting = gauge.GetValue()
+		sample.hasWaiting = gauge != nil && validInferenceMetric(sample.waiting)
+		engines[key] = sample
+	}
+	for _, metric := range families["vllm:num_requests_running"].GetMetric() {
+		key := inferenceMetricKey(metric)
+		sample := engines[key]
+		gauge := metric.GetGauge()
+		sample.running = gauge.GetValue()
+		sample.hasRunning = gauge != nil && validInferenceMetric(sample.running)
+		engines[key] = sample
 	}
 	if requireQueueTime {
-		family := families["vllm:request_queue_time_seconds"]
-		if len(family.GetMetric()) == 0 {
-			return sample, fmt.Errorf("missing queue time histogram")
-		}
-		for _, metric := range family.GetMetric() {
+		for _, metric := range families["vllm:request_queue_time_seconds"].GetMetric() {
+			key := inferenceMetricKey(metric)
+			sample := engines[key]
 			h := metric.GetHistogram()
-			if h == nil || !validInferenceMetric(h.GetSampleSum()) {
-				return sample, fmt.Errorf("invalid queue time histogram")
-			}
-			sample.queueSum += h.GetSampleSum()
-			sample.queueCount += float64(h.GetSampleCount())
+			sample.queueSum = h.GetSampleSum()
+			sample.queueCount = float64(h.GetSampleCount())
+			sample.hasQueueTime = h != nil && h.SampleCount != nil && h.SampleSum != nil && validInferenceMetric(sample.queueSum)
+			engines[key] = sample
 		}
 	}
-	return sample, nil
+	if len(engines) == 0 {
+		return nil, fmt.Errorf("no vLLM inference load metrics")
+	}
+	return engines, nil
+}
+
+func inferenceMetricKey(metric *metrics.Metric) string {
+	labels := make([]string, 0, len(metric.Label))
+	for _, pair := range metric.Label {
+		labels = append(labels, pair.GetName()+"="+strconv.Quote(pair.GetValue()))
+	}
+	slices.Sort(labels)
+	return strings.Join(labels, ",")
 }
 
 func validInferenceMetric(value float64) bool {
 	return value >= 0 && !math.IsInf(value, 0)
 }
 
-func (m *inferenceLoadMonitor) update(next inferenceLoadSample, now time.Time) {
-	previous := m.sample.Load()
-	next.observedAt = now
-	if previous != nil && next.waiting > 0 && now.Sub(previous.observedAt) <= inferenceSampleMaxAge &&
-		next.queueCount >= previous.queueCount && next.queueSum >= previous.queueSum {
-		if next.queueCount > previous.queueCount {
-			next.queueTime = (next.queueSum - previous.queueSum) / (next.queueCount - previous.queueCount)
-			next.queueObservedAt = now
-		} else {
-			next.queueTime = previous.queueTime
-			next.queueObservedAt = previous.queueObservedAt
+func (m *inferenceLoadMonitor) update(engines map[string]inferenceLoadSample, now time.Time) {
+	if previous := m.sample.Load(); previous != nil && now.Sub(previous.at) <= inferenceSampleMaxAge {
+		for key, next := range engines {
+			last := previous.engines[key]
+			if !next.hasWaiting || !next.hasQueueTime || !last.hasQueueTime || next.waiting == 0 ||
+				next.queueCount < last.queueCount || next.queueSum < last.queueSum {
+				continue
+			}
+			if next.queueCount > last.queueCount {
+				next.queueTime = (next.queueSum - last.queueSum) / (next.queueCount - last.queueCount)
+				next.queueObservedAt = now
+			} else {
+				next.queueTime = last.queueTime
+				next.queueObservedAt = last.queueObservedAt
+			}
+			engines[key] = next
 		}
 	}
-	m.sample.Store(&next)
+	m.sample.Store(&inferenceLoadSnapshot{engines: engines, at: now})
 }
 
-func (m *inferenceLoadMonitor) overloadReason(now time.Time) string {
-	sample := m.sample.Load()
-	if sample == nil || now.Sub(sample.observedAt) > inferenceSampleMaxAge {
-		return ""
+func (m *inferenceLoadMonitor) availability(now time.Time) inferenceAvailability {
+	snapshot := m.sample.Load()
+	if snapshot == nil || now.Sub(snapshot.at) > inferenceSampleMaxAge {
+		return inferenceUnknown
 	}
-	switch {
-	case m.config.MaxWaiting > 0 && sample.waiting >= float64(m.config.MaxWaiting):
-		return "inference_waiting_limit"
-	case m.config.MaxRunning > 0 && sample.running >= float64(m.config.MaxRunning):
-		return "inference_running_limit"
-	case m.config.MaxQueueTimeSeconds > 0 && sample.waiting > 0 &&
-		!sample.queueObservedAt.IsZero() && now.Sub(sample.queueObservedAt) <= inferenceSampleMaxAge &&
-		sample.queueTime >= m.config.MaxQueueTimeSeconds:
-		return "inference_queue_time_limit"
-	default:
-		return ""
+	result := inferenceFull
+	if len(snapshot.engines) < max(m.config.ExpectedEngines, 1) {
+		result = inferenceUnknown
 	}
+	for _, sample := range snapshot.engines {
+		switch sample.availability(m.config, now) {
+		case inferenceAvailable:
+			return inferenceAvailable
+		case inferenceUnknown:
+			result = inferenceUnknown
+		}
+	}
+	return result
 }
 
-func InferenceOverloadReason(channelID int) string {
+func (s inferenceLoadSample) availability(config inferenceLoadConfig, now time.Time) inferenceAvailability {
+	waitingLimit := config.MaxWaiting > 0
+	runningLimit := config.MaxRunning > 0
+	timeLimit := config.MaxQueueTimeSeconds > 0
+	queueTimeKnown := !s.queueObservedAt.IsZero() && now.Sub(s.queueObservedAt) <= inferenceSampleMaxAge
+	if waitingLimit && s.hasWaiting && s.waiting >= float64(config.MaxWaiting) ||
+		runningLimit && s.hasRunning && s.running >= float64(config.MaxRunning) ||
+		timeLimit && s.hasWaiting && s.waiting > 0 && queueTimeKnown && s.queueTime >= config.MaxQueueTimeSeconds {
+		return inferenceFull
+	}
+	if waitingLimit && !s.hasWaiting || runningLimit && !s.hasRunning ||
+		timeLimit && (!s.hasWaiting || s.waiting > 0 && !queueTimeKnown) {
+		return inferenceUnknown
+	}
+	return inferenceAvailable
+}
+
+func inferenceChannelAvailability(channelID int, now time.Time) inferenceAvailability {
 	if monitor := inferenceLoadMonitors[channelID]; monitor != nil {
-		return monitor.overloadReason(time.Now())
+		return monitor.availability(now)
 	}
-	return ""
+	return inferenceUnknown
 }
