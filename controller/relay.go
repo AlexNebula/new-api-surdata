@@ -342,6 +342,12 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 		return channel, nil
 	}
 	channel, selectGroup, err := service.CacheGetRandomSatisfiedChannel(retryParam)
+	if errors.Is(err, model.ErrChannelAdmissionRejected) {
+		if !c.Writer.Written() {
+			c.Header("Retry-After", "1")
+		}
+		return nil, types.NewErrorWithStatusCode(err, service.InferenceOverloadCode, http.StatusServiceUnavailable, types.ErrOptionWithSkipRetry())
+	}
 	if err != nil {
 		return nil, types.NewError(errors.New(i18n.T(c, i18n.MsgRelayRetryGetChannelFailed, map[string]any{"Group": selectGroup, "Model": info.OriginModelName, "Error": err.Error()})), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
 	}
