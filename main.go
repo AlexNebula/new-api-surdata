@@ -333,6 +333,9 @@ func InitResources() error {
 	ratio_setting.InitRatioSettings()
 
 	service.InitHttpClient()
+	if err := service.StartInferenceLoadMonitor(context.Background(), os.Getenv("NEW_API_INFERENCE_LOAD_LIMITS")); err != nil {
+		return err
+	}
 
 	// Initialize SQL Database
 	err = model.InitDB()
